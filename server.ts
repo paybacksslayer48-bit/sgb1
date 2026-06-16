@@ -3,9 +3,28 @@ import path from "path";
 import fs from "fs";
 import { createServer as createViteServer } from "vite";
 import { GoogleGenAI, Type } from "@google/genai";
+import admin from "firebase-admin";
 
 const PORT = 3000;
 const DB_FILE = path.join(process.cwd(), "void_archive_db.json");
+
+// Initialize Firebase Admin SDK using firebase-applet-config.json
+let firestoreDb: any = null;
+try {
+  const configPath = path.join(process.cwd(), "firebase-applet-config.json");
+  if (fs.existsSync(configPath)) {
+    const firebaseConfig = JSON.parse(fs.readFileSync(configPath, "utf-8"));
+    admin.initializeApp({
+      projectId: firebaseConfig.projectId
+    });
+    firestoreDb = (admin as any).firestore();
+    console.log("Firebase Firestore initialized with Project ID:", firebaseConfig.projectId);
+  } else {
+    console.error("firebase-applet-config.json not found, skipping cloud persistence initialization.");
+  }
+} catch (err) {
+  console.error("Failed to initialize Firebase Admin SDK:", err);
+}
 
 // Ensure old DB file is loaded and persistently stored to secure admin drafts and inventory
 // If the DB file does not exist, it will be automatically formatted and pre-seeded on first run.
@@ -207,9 +226,163 @@ function readDB(): Database {
   return initial;
 }
 
+async function syncFromFirestore(db: Database): Promise<Database> {
+  if (!firestoreDb) return db;
+  try {
+    console.log("Syncing database tables from Google Cloud Firestore...");
+
+    // 1. Sync Products
+    const productsSnapshot = await firestoreDb.collection("products").get();
+    if (!productsSnapshot.empty) {
+      const dbProducts: any[] = [];
+      productsSnapshot.forEach((doc: any) => {
+        dbProducts.push(doc.data());
+      });
+      db.products = dbProducts;
+      console.log(`Loaded ${dbProducts.length} products from Firestore.`);
+    } else {
+      console.log("Firestore products collection is empty. Seeding defaults...");
+      for (const p of db.products) {
+        await firestoreDb.collection("products").doc(p.id).set(p);
+      }
+    }
+
+    // 2. Sync Orders
+    const ordersSnapshot = await firestoreDb.collection("orders").get();
+    if (!ordersSnapshot.empty) {
+      const dbOrders: any[] = [];
+      ordersSnapshot.forEach((doc: any) => {
+        dbOrders.push(doc.data());
+      });
+      db.orders = dbOrders;
+      console.log(`Loaded ${dbOrders.length} orders from Firestore.`);
+    } else if (db.orders && db.orders.length > 0) {
+      console.log("Seeding existing local orders to Firestore...");
+      for (const o of db.orders) {
+        await firestoreDb.collection("orders").doc(o.id).set(o);
+      }
+    }
+
+    // 3. Sync TelegramDrafts
+    const draftsSnapshot = await firestoreDb.collection("telegramDrafts").get();
+    if (!draftsSnapshot.empty) {
+      const dbDrafts: any[] = [];
+      draftsSnapshot.forEach((doc: any) => {
+        dbDrafts.push(doc.data());
+      });
+      db.telegramDrafts = dbDrafts;
+      console.log(`Loaded ${dbDrafts.length} telegram drafts from Firestore.`);
+    } else if (db.telegramDrafts && db.telegramDrafts.length > 0) {
+      console.log("Seeding existing local telegram drafts to Firestore...");
+      for (const d of db.telegramDrafts) {
+        await firestoreDb.collection("telegramDrafts").doc(d.id).set(d);
+      }
+    }
+
+    // 4. Sync TelegramConfig
+    const configDoc = await firestoreDb.collection("config").doc("telegramConfig").get();
+    if (configDoc.exists) {
+      db.telegramConfig = configDoc.data();
+      console.log("Loaded telegram config from Firestore:", db.telegramConfig);
+    } else if (db.telegramConfig) {
+      await firestoreDb.collection("config").doc("telegramConfig").set(db.telegramConfig);
+    }
+
+    // 5. Sync VisitorCounter
+    const counterDoc = await firestoreDb.collection("config").doc("visitorCounter").get();
+    if (counterDoc.exists) {
+      const data = counterDoc.data();
+      db.visitorCounter = data.visitorCounter || 0;
+      console.log("Loaded visitor counter from Firestore:", db.visitorCounter);
+    } else if (typeof db.visitorCounter !== "undefined") {
+      await firestoreDb.collection("config").doc("visitorCounter").set({ visitorCounter: db.visitorCounter });
+    }
+
+    // Capture the state locally
+    fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2), "utf-8");
+  } catch (err) {
+    console.error("Error syncing from Firestore:", err);
+  }
+  return db;
+}
+
+async function syncToFirestore(db: Database) {
+  if (!firestoreDb) return;
+  try {
+    // 1. Sync Products (overwriting or aligning)
+    const productsSnapshot = await firestoreDb.collection("products").get();
+    const existingIds = new Set(db.products.map(p => p.id));
+    
+    // Delete removed products
+    const deletePromises: Promise<any>[] = [];
+    productsSnapshot.forEach((doc: any) => {
+      if (!existingIds.has(doc.id)) {
+        deletePromises.push(doc.ref.delete());
+      }
+    });
+    await Promise.all(deletePromises);
+
+    // Save/update existing products
+    const productPromises = db.products.map(p => {
+      return firestoreDb.collection("products").doc(p.id).set(p);
+    });
+    await Promise.all(productPromises);
+
+    // 2. Sync Orders
+    const ordersSnapshot = await firestoreDb.collection("orders").get();
+    const existingOrderIds = new Set(db.orders.map(o => o.id));
+    const deleteOrderPromises: Promise<any>[] = [];
+    ordersSnapshot.forEach((doc: any) => {
+      if (!existingOrderIds.has(doc.id)) {
+        deleteOrderPromises.push(doc.ref.delete());
+      }
+    });
+    await Promise.all(deleteOrderPromises);
+
+    const orderPromises = db.orders.map(o => {
+      return firestoreDb.collection("orders").doc(o.id).set(o);
+    });
+    await Promise.all(orderPromises);
+
+    // 3. Sync TelegramDrafts
+    const draftsSnapshot = await firestoreDb.collection("telegramDrafts").get();
+    const existingDraftIds = new Set((db.telegramDrafts || []).map(d => d.id));
+    const deleteDraftPromises: Promise<any>[] = [];
+    draftsSnapshot.forEach((doc: any) => {
+      if (!existingDraftIds.has(doc.id)) {
+        deleteDraftPromises.push(doc.ref.delete());
+      }
+    });
+    await Promise.all(deleteDraftPromises);
+
+    const draftPromises = (db.telegramDrafts || []).map(d => {
+      return firestoreDb.collection("telegramDrafts").doc(d.id).set(d);
+    });
+    await Promise.all(draftPromises);
+
+    // 4. Sync TelegramConfig
+    if (db.telegramConfig) {
+      await firestoreDb.collection("config").doc("telegramConfig").set(db.telegramConfig);
+    }
+
+    // 5. Sync VisitorCounter
+    if (typeof db.visitorCounter !== "undefined") {
+      await firestoreDb.collection("config").doc("visitorCounter").set({ visitorCounter: db.visitorCounter });
+    }
+
+    console.log("Successfully synchronized all entities to Google Cloud Firestore.");
+  } catch (err) {
+    console.error("Error synchronizing to Firestore:", err);
+  }
+}
+
 function writeDB(db: Database) {
   try {
     fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2), "utf-8");
+    // Background cloud replication
+    syncToFirestore(db).catch(err => {
+      console.error("Background Firestore sync failed:", err);
+    });
   } catch (err) {
     console.error("Error writing to database file:", err);
   }
@@ -417,6 +590,9 @@ async function startServer() {
   // Initialize DB helper
   let dbObj = readDB();
   convertLocalProductsAndDraftsToBase64(dbObj);
+
+  // Async load state from Google Cloud Firestore
+  dbObj = await syncFromFirestore(dbObj);
 
   // Shared Gemini client setup using recommended structure and User-Agent
   let ai: GoogleGenAI | null = null;
